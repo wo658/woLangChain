@@ -112,6 +112,164 @@ def _get_usage_metadata_from_generation_info(
     return None
 
 
+def _process_thinking_buffer(
+    content: str, buffer: str, in_thinking_block: bool
+) -> tuple[str, str, bool, bool]:
+    """Process content through a buffer to strip thinking tags.
+
+    Supports <think>, <thought>, and <thinking> tags.
+
+    Args:
+        content: New content chunk to process.
+        buffer: Current buffer of potential partial tags.
+        in_thinking_block: Whether we are currently inside a thinking block.
+
+    Returns:
+        Tuple of (processed_content, new_buffer, new_in_thinking_block, has_thinking_tags).
+    """
+    buffer += content
+    output = []
+    has_thinking_tags = False
+
+    # Tags to support
+    start_tags = ["<think>", "<thought>", "<thinking>"]
+    end_tags = ["</think>", "</thought>", "</thinking>"]
+
+    while True:
+        if not in_thinking_block:
+            # 1. Look for any start tag
+            found_start_index = -1
+            found_tag_len = 0
+
+            for tag in start_tags:
+                idx = buffer.find(tag)
+                if idx != -1:
+                    # If we found multiple, take the first one
+                    if found_start_index == -1 or idx < found_start_index:
+                        found_start_index = idx
+                        found_tag_len = len(tag)
+
+            if found_start_index != -1:
+                has_thinking_tags = True
+                output.append(buffer[:found_start_index])
+                buffer = buffer[found_start_index + found_tag_len :]
+                in_thinking_block = True
+                continue
+
+            # 2. Look for any orphaned end tag (upstream bug handling)
+            found_end_index = -1
+            found_end_len = 0
+
+            for tag in end_tags:
+                idx = buffer.find(tag)
+                if idx != -1:
+                    if found_end_index == -1 or idx < found_end_index:
+                        found_end_index = idx
+                        found_end_len = len(tag)
+
+            if found_end_index != -1:
+                has_thinking_tags = True
+                # Found end tag without preceding start tag.
+                # Discard everything before it in this buffer as it's likely leaked thought.
+                buffer = buffer[found_end_index + found_end_len :].lstrip()
+                # We treat this as the end of a block we didn't know we were in.
+                continue
+
+            # 3. Check for partial start tag at the end
+            partial_match = False
+            longest_partial = 0
+
+            for tag in start_tags:
+                # Check suffixes of buffer against prefixes of tag
+                # limit check to min(len(buffer), len(tag)-1)
+                check_len = min(len(buffer), len(tag) - 1)
+                for i in range(check_len, 0, -1):
+                    if buffer.endswith(tag[:i]):
+                        if i > longest_partial:
+                            longest_partial = i
+                            partial_match = True
+                        break # Found longest for this tag
+
+            if partial_match:
+                # Move non-partial part to output, keep partial in buffer
+                output.append(buffer[:-longest_partial])
+                buffer = buffer[-longest_partial:]
+            else:
+                # 4. Check for partial end tag at the end (orphaned handling)
+                # Only need to check if it doesn't overlap with start tags?
+                # Actually, if we didn't find a partial start tag, we check for partial end tag.
+                # But <think> and </think> share '<' and '<th'.
+                # If we are here, buffer does NOT end with any prefix of start tags.
+                # But wait, '<' IS a prefix of start tag.
+                # So if buffer ends with '<', partial_match would be True above.
+                # So strictly speaking, we only check end tags if their prefix isn't covered by start tags?
+                # Or just check them. If we find a partial end tag, we treat it as a partial start tag match logic:
+                # i.e., keep it in buffer.
+
+                # Note: </think> starts with </ which is NOT in <think>.
+                # So we do need to check for end tags.
+
+                partial_end_match = False
+                longest_partial_end = 0
+
+                for tag in end_tags:
+                    check_len = min(len(buffer), len(tag) - 1)
+                    for i in range(check_len, 0, -1):
+                        if buffer.endswith(tag[:i]):
+                            if i > longest_partial_end:
+                                longest_partial_end = i
+                                partial_end_match = True
+                            break
+
+                if partial_end_match:
+                    output.append(buffer[:-longest_partial_end])
+                    buffer = buffer[-longest_partial_end:]
+                else:
+                    output.append(buffer)
+                    buffer = ""
+            break
+
+        else:
+            # Look for any end tag
+            found_end_index = -1
+            found_end_len = 0
+
+            for tag in end_tags:
+                idx = buffer.find(tag)
+                if idx != -1:
+                    if found_end_index == -1 or idx < found_end_index:
+                        found_end_index = idx
+                        found_end_len = len(tag)
+
+            if found_end_index != -1:
+                has_thinking_tags = True
+                buffer = buffer[found_end_index + found_end_len :].lstrip()
+                in_thinking_block = False
+                continue
+
+            # Check for partial end tag at the end
+            partial_match = False
+            longest_partial = 0
+
+            for tag in end_tags:
+                check_len = min(len(buffer), len(tag) - 1)
+                for i in range(check_len, 0, -1):
+                    if buffer.endswith(tag[:i]):
+                        if i > longest_partial:
+                            longest_partial = i
+                            partial_match = True
+                        break
+
+            if partial_match:
+                # We are in thinking block, discard non-partial part
+                buffer = buffer[-longest_partial:]
+            else:
+                buffer = ""
+            break
+
+    return "".join(output), buffer, in_thinking_block, has_thinking_tags
+
+
 def _parse_json_string(
     json_string: str,
     *,
@@ -1022,6 +1180,8 @@ class ChatOllama(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        if "stream" not in kwargs:
+            kwargs["stream"] = False
         final_chunk = self._chat_stream_with_aggregation(
             messages, stop, run_manager, verbose=self.verbose, **kwargs
         )
@@ -1046,6 +1206,10 @@ class ChatOllama(BaseChatModel):
         **kwargs: Any,
     ) -> Iterator[ChatGenerationChunk]:
         reasoning = kwargs.get("reasoning", self.reasoning)
+        buffer = ""
+        in_thinking_block = False
+        warned_about_reasoning = False
+
         for stream_resp in self._create_chat_stream(messages, stop, **kwargs):
             if not isinstance(stream_resp, str):
                 content = (
@@ -1069,6 +1233,25 @@ class ChatOllama(BaseChatModel):
                         "was generated. Skipping this response."
                     )
                     continue
+
+                if reasoning is False:
+                    (
+                        content,
+                        buffer,
+                        in_thinking_block,
+                        tags_found,
+                    ) = _process_thinking_buffer(content, buffer, in_thinking_block)
+                    if tags_found and not warned_about_reasoning:
+                        log.warning(
+                            "Reasoning tags were detected in the output despite reasoning=False. "
+                            "This indicates the Ollama API did not correctly filter them. "
+                            "The reasoning content has been manually stripped. "
+                            "For better performance and stability, consider using a model like qwen3:8b."
+                        )
+                        warned_about_reasoning = True
+
+                    if stream_resp.get("done") is True and not in_thinking_block:
+                        content += buffer
 
                 if stream_resp.get("done") is True:
                     generation_info = dict(stream_resp)
@@ -1123,6 +1306,10 @@ class ChatOllama(BaseChatModel):
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
         reasoning = kwargs.get("reasoning", self.reasoning)
+        buffer = ""
+        in_thinking_block = False
+        warned_about_reasoning = False
+
         async for stream_resp in self._acreate_chat_stream(messages, stop, **kwargs):
             if not isinstance(stream_resp, str):
                 content = (
@@ -1146,6 +1333,25 @@ class ChatOllama(BaseChatModel):
                         "was generated. Skipping this response."
                     )
                     continue
+
+                if reasoning is False:
+                    (
+                        content,
+                        buffer,
+                        in_thinking_block,
+                        tags_found,
+                    ) = _process_thinking_buffer(content, buffer, in_thinking_block)
+                    if tags_found and not warned_about_reasoning:
+                        log.warning(
+                            "Reasoning tags were detected in the output despite reasoning=False. "
+                            "This indicates the Ollama API did not correctly filter them. "
+                            "The reasoning content has been manually stripped. "
+                            "For better performance and stability, consider using a model like qwen3:8b."
+                        )
+                        warned_about_reasoning = True
+
+                    if stream_resp.get("done") is True and not in_thinking_block:
+                        content += buffer
 
                 if stream_resp.get("done") is True:
                     generation_info = dict(stream_resp)
@@ -1200,6 +1406,8 @@ class ChatOllama(BaseChatModel):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        if "stream" not in kwargs:
+            kwargs["stream"] = False
         final_chunk = await self._achat_stream_with_aggregation(
             messages, stop, run_manager, verbose=self.verbose, **kwargs
         )
@@ -1314,11 +1522,9 @@ class ChatOllama(BaseChatModel):
                 - `'parsing_error'`: `BaseException | None`
 
         !!! warning "Behavior changed in `langchain-ollama` 0.2.2"
-
             Added support for structured output API via `format` parameter.
 
         !!! warning "Behavior changed in `langchain-ollama` 0.3.0"
-
             Updated default `method` to `'json_schema'`.
 
         ??? note "Example: `schema=Pydantic` class, `method='json_schema'`, `include_raw=False`"
